@@ -104,8 +104,7 @@ public sealed class FileOperationsUtil : IFileOperationsUtil
 
     private async ValueTask NormalizeKafkaIntegerLimits(string openApiPath, CancellationToken cancellationToken)
     {
-        string json = await _fileUtil.Read(openApiPath, cancellationToken: cancellationToken);
-        JsonNode root = JsonNode.Parse(json) ?? throw new InvalidOperationException("DigitalOcean OpenAPI JSON is empty.");
+        JsonNode root = await ReadDocument(openApiPath, cancellationToken) ?? throw new InvalidOperationException("DigitalOcean OpenAPI JSON is empty.");
 
         JsonObject properties = root["components"]?["schemas"]?["kafka_topic_config"]?["properties"] as JsonObject
             ?? throw new InvalidOperationException("DigitalOcean KafkaTopicConfig schema was not found.");
@@ -122,7 +121,7 @@ public sealed class FileOperationsUtil : IFileOperationsUtil
             property["example"] = long.MaxValue;
         }
 
-        await _fileUtil.Write(openApiPath, root.ToJsonString(new JsonSerializerOptions {WriteIndented = false}), cancellationToken: cancellationToken);
+        await _fileUtil.Write(openApiPath, root.ToJsonString(), cancellationToken: cancellationToken);
     }
 
     private async ValueTask<string> ResolveNpmExecutable(CancellationToken cancellationToken)
@@ -183,9 +182,8 @@ public sealed class FileOperationsUtil : IFileOperationsUtil
             {
                 try
                 {
-                    List<string> dirFiles = await _directoryUtil.GetFilesByExtension(dir, "", false, cancellationToken);
-                    List<string> subDirs = await _directoryUtil.GetAllDirectories(dir, cancellationToken);
-                    if (dirFiles.Count == 0 && subDirs.Count == 0)
+                    cancellationToken.ThrowIfCancellationRequested();
+                    if (!System.IO.Directory.EnumerateFileSystemEntries(dir).Any())
                     {
                         await _directoryUtil.Delete(dir, cancellationToken);
                         if (_logger.IsEnabled(LogLevel.Information))
@@ -202,6 +200,18 @@ public sealed class FileOperationsUtil : IFileOperationsUtil
         {
             _logger.LogError(ex, "An error occurred while cleaning the directory: {DirectoryPath}", directoryPath);
         }
+    }
+
+    private async ValueTask<JsonNode?> ReadDocument(string path, CancellationToken cancellationToken)
+    {
+        await using FileStream stream = _fileUtil.OpenRead(path, log: false);
+        int first = stream.ReadByte();
+        stream.Position = 0;
+        // Retain StreamReader's UTF-16 and UTF-32 BOM support for non-UTF-8 specifications.
+        if (first is 0xff or 0xfe or 0)
+            return JsonNode.Parse(await _fileUtil.Read(path, log: false, cancellationToken));
+
+        return await JsonNode.ParseAsync(stream, cancellationToken: cancellationToken);
     }
 
     private async ValueTask BuildAndPush(string gitDirectory, CancellationToken cancellationToken)
