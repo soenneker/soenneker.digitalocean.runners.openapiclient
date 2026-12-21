@@ -27,6 +27,11 @@ namespace Soenneker.DigitalOcean.Runners.OpenApiClient.Utils;
 /// <inheritdoc cref="IFileOperationsUtil"/>
 public sealed class FileOperationsUtil : IFileOperationsUtil
 {
+    private static readonly Action<ILogger, string, Exception?> _fileDeleted =
+        LoggerMessage.Define<string>(LogLevel.Information, default, "Deleted file: {FilePath}");
+    private static readonly Action<ILogger, string, Exception?> _directoryDeleted =
+        LoggerMessage.Define<string>(LogLevel.Information, default, "Deleted empty directory: {DirectoryPath}");
+
     private readonly ILogger<FileOperationsUtil> _logger;
     private readonly IConfiguration _configuration;
     private readonly IGitUtil _gitUtil;
@@ -89,7 +94,7 @@ public sealed class FileOperationsUtil : IFileOperationsUtil
         await DeleteAllExceptCsproj(srcDirectory, cancellationToken);
 
         await _kiotaUtil.Generate(fixedFilePath, "DigitalOceanOpenApiClient", Constants.Library, gitDirectory, cancellationToken).NoSync();
-        await _openApiFixer.SanitizeGeneratedEnumMembers(Path.Combine(gitDirectory, "src", Constants.Library), cancellationToken).NoSync();
+        await _openApiFixer.SanitizeGeneratedEnumMembers(srcDirectory, cancellationToken).NoSync();
 
         await BuildAndPush(gitDirectory, cancellationToken).NoSync();
     }
@@ -99,7 +104,8 @@ public sealed class FileOperationsUtil : IFileOperationsUtil
         string yaml = await _fileUtil.Read(yamlPath, cancellationToken: cancellationToken);
         string sanitized = Regex.Replace(yaml, @"https://hooks\.slack\.com/services/[^\s\""']+", "https://example.invalid/slack-webhook");
 
-        await _fileUtil.Write(yamlPath, sanitized, cancellationToken: cancellationToken);
+        if (!ReferenceEquals(yaml, sanitized))
+            await _fileUtil.Write(yamlPath, sanitized, cancellationToken: cancellationToken);
     }
 
     private async ValueTask NormalizeKafkaIntegerLimits(string openApiPath, CancellationToken cancellationToken)
@@ -121,7 +127,9 @@ public sealed class FileOperationsUtil : IFileOperationsUtil
             property["example"] = long.MaxValue;
         }
 
-        await _fileUtil.Write(openApiPath, root.ToJsonString(), cancellationToken: cancellationToken);
+        await _fileUtil.WriteAtomically(openApiPath,
+            (stream, token) => new ValueTask(JsonSerializer.SerializeAsync(stream, root, SpecificationJsonContext.Default.JsonNode, token)),
+            cancellationToken: cancellationToken);
     }
 
     private async ValueTask<string> ResolveNpmExecutable(CancellationToken cancellationToken)
@@ -129,11 +137,22 @@ public sealed class FileOperationsUtil : IFileOperationsUtil
         if (!OperatingSystem.IsWindows())
             return "npm";
 
-        foreach (string directory in Environment.GetEnvironmentVariable("PATH")?.Split(Path.PathSeparator) ?? [])
+        string? searchPath = Environment.GetEnvironmentVariable("PATH");
+        if (searchPath is null)
+            return "npm.cmd";
+
+        int start = 0;
+        while (true)
         {
-            string path = Path.Combine(directory.Trim('"'), "npm.cmd");
+            int end = searchPath.IndexOf(Path.PathSeparator, start);
+            ReadOnlySpan<char> directory = searchPath.AsSpan(start, (end < 0 ? searchPath.Length : end) - start).Trim('"');
+            string path = Path.Join(directory, "npm.cmd");
             if (await _fileUtil.Exists(path, cancellationToken))
                 return path;
+
+            if (end < 0)
+                break;
+            start = end + 1;
         }
 
         return "npm.cmd";
@@ -164,8 +183,7 @@ public sealed class FileOperationsUtil : IFileOperationsUtil
                     try
                     {
                         await _fileUtil.Delete(file, ignoreMissing: true, log: false, cancellationToken);
-                        if (_logger.IsEnabled(LogLevel.Information))
-                            _logger.LogInformation("Deleted file: {FilePath}", file);
+                        _fileDeleted(_logger, file, null);
                     }
                     catch (Exception ex)
                     {
@@ -186,8 +204,7 @@ public sealed class FileOperationsUtil : IFileOperationsUtil
                     if (!System.IO.Directory.EnumerateFileSystemEntries(dir).Any())
                     {
                         await _directoryUtil.Delete(dir, cancellationToken);
-                        if (_logger.IsEnabled(LogLevel.Information))
-                            _logger.LogInformation("Deleted empty directory: {DirectoryPath}", dir);
+                        _directoryDeleted(_logger, dir, null);
                     }
                 }
                 catch (Exception ex)
